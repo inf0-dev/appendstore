@@ -1,6 +1,9 @@
 package appendstore
 
-import "sort"
+import (
+	"sort"
+	"sync"
+)
 
 // Metadata is the application-defined metadata associated with a value.
 // Its Attributes map is always a defensive copy owned by the caller.
@@ -28,6 +31,11 @@ type index struct {
 	indexedFields map[string]struct{}
 	byAttribute   map[string]map[string]map[string]struct{} // field -> value -> keys
 
+	// sortedMu guards the sortedKeys cache. KeysSortedByOffset rebuilds it while
+	// Store.ForEach holds only the store's read lock, so concurrent readers would
+	// otherwise write it at the same time. Put and Delete mark it dirty under the
+	// store's write lock, which already excludes those readers.
+	sortedMu    sync.Mutex
 	sortedKeys  []string
 	sortedDirty bool
 }
@@ -87,6 +95,8 @@ func (idx *index) Keys() []string {
 }
 
 func (idx *index) KeysSortedByOffset() []string {
+	idx.sortedMu.Lock()
+	defer idx.sortedMu.Unlock()
 	if !idx.sortedDirty && len(idx.sortedKeys) == len(idx.entries) {
 		return append([]string(nil), idx.sortedKeys...)
 	}

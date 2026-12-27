@@ -1043,3 +1043,47 @@ func TestSyncAndOperationsAfterClose(t *testing.T) {
 		t.Fatalf("put after close error = %v", err)
 	}
 }
+
+// Concurrent ForEach calls hold only the read lock, and each may rebuild the
+// sorted-key cache after a write marked it dirty; the rebuild must not race.
+// Run with -race.
+func TestConcurrentForEachAfterWrites(t *testing.T) {
+	store := openTestStore(t, filepath.Join(t.TempDir(), "data.log"))
+	for i := 0; i < 20; i++ {
+		if err := store.Put(fmt.Sprintf("seed-%02d", i), []byte("value"), nil); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+	}
+
+	const readers = 8
+	for round := 0; round < 200; round++ {
+		// Each write leaves the cache dirty, so the next readers all rebuild it
+		if err := store.Put(fmt.Sprintf("key-%03d", round), []byte("value"), nil); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, readers)
+		for r := 0; r < readers; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				seen := 0
+				if err := store.ForEach(func(string, []byte) error { seen++; return nil }); err != nil {
+					errs <- err
+					return
+				}
+				if want := 20 + round + 1; seen != want {
+					errs <- fmt.Errorf("round %d: ForEach saw %d keys, want %d", round, seen, want)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+	}
+}
